@@ -16,6 +16,10 @@
 >
 > **本文与旧版的关系**：[M5_E1_Enhanced_Search_Design.md](M5_E1_Enhanced_Search_Design.md) 保留为历史记录，
 > **不修改、不删除、不再作为 E2～E7 的实施依据**。两者冲突时以本文件为准。
+>
+> **本轮定点修订（路由精度）**：明确包级配置 `CONFIG_MISSING` 时**不执行 `PageMatcher`**，由配置加载状态
+> 直接进入 `GENERIC`；只有 `CONFIG_LOADED` 之后才执行页面匹配与当前页 Helper 选择。本条只澄清表述，
+> 不改变 §0.3 的能力修订结论，也不改变任何已冻结契约（四种 method、页面级 Helper 原则、通道不降级等）。
 
 ---
 
@@ -68,9 +72,11 @@
 
 1. Enhanced Search 只做四件事：选能力 → 转关键词 → 执行 → 报结果；**不判断是否搜到、是否播放**（§3.1、§12.3）。
 2. 搜索能力分两类：专用配置搜索（四 method）与内置通用搜索；**通用搜索不是第五种 method**（§5.1）。
-3. 一次任务只做一次观察、一次目标包解析、一次配置加载、一次页面匹配、**一次路由决策**（§3.2、§5.3）。
+3. 一次任务只做一次页面快照、一次目标包解析、一次配置加载、**一次路由决策**；页面匹配（`PageMatcher`）
+   **只在配置加载成功后执行一次**，`CONFIG_MISSING` 时不做页面匹配（§3.2、§5.2、§5.3）。
 4. 路由三值：`DEDICATED` / `GENERIC` / `FAIL`；触发依据是**配置状态，不是执行结果**（§5.3、§5.9）。
-5. 通用搜索只接两种状态：`CONFIG_MISSING` 与"当前页唯一命中但无 `helpers.search`"；其余一律失败（§5.5）。
+5. 通用搜索**有且只有两个触发入口**：包级配置缺失（`CONFIG_MISSING`，**不经过 `PageMatcher`**）与本页唯一命中但未声明
+   `helpers.search`（`Matched(def=null)`）；其余一律失败（§5.5）。
 6. 通用搜索复用 `MacroBuilder` 既有能力，固定不提交、固定不转换关键词（§5.6、§5.8）。
 7. 目标包必须等于当前前台包；**任何情况都不自动启动或操作另一个应用**（§5.7）。
 8. 四种 method 都必须先完成页面匹配；Root 只是 Intent/DeepLink 通道，不互相降级（§6、§10.1）。
@@ -83,7 +89,7 @@
 
 ### 1.1 目标
 
-1. 统一入口读取**当前唯一命中页面**的 Search 配置；无专用配置时按明确规则使用内置通用搜索。
+1. 统一入口在**配置加载成功且页面唯一命中**时读取**该页面**的 Search 配置；当前页确定没有专用 Search 时按明确规则使用内置通用搜索（§5.5）。
 2. 支持四种确定搜索方式与内置通用搜索分支，两条路径的触发条件、能力边界互不重叠。
 3. 支持关键词三种转换（原文/拼音首字母/拼音全拼），仅作用于专用配置路径。
 4. 支持 APP 与 ROOT 两种 Intent 执行通道，通道不自动切换。
@@ -110,13 +116,13 @@
 | 术语 | 含义 |
 |---|---|
 | 专用配置搜索 | 由当前页 `helpers.search` 决定，`method` 四选一 |
-| 内置通用搜索 | 当前页确定没有专用 Search 时使用的基础能力；无配置、无 method、无参数 |
+| 内置通用搜索 | 确定当前页没有专用 Search 时使用的基础能力；无配置、无 method、无参数 |
 | 搜索路由（route） | `DEDICATED` / `GENERIC` / `FAIL`；**不是** method |
 | 搜索方式（method） | `GENERAL` / `EXPLICIT_INTENT` / `DEEP_LINK` / `VIRTUAL_KEYBOARD` |
 | 执行通道（execution） | `APP` / `ROOT`；仅对 Intent / Deep Link 有效 |
 | 关键词转换（queryFormat） | `ORIGINAL` / `PINYIN_INITIALS` / `PINYIN_FULL`；仅专用配置路径使用 |
 | 键盘档案 | 独立 JSON，描述某应用虚拟键盘的归一化按键坐标（仅直接字符键） |
-| 配置状态（configState） | `DEDICATED_PRESENT` / `PAGE_HELPER_ABSENT` / `PACKAGE_CONFIG_MISSING` / `CONFIG_INVALID` / `PAGE_UNMATCHED` / `PAGE_CONFLICT` |
+| 配置状态（configState） | `DEDICATED_PRESENT` / `PAGE_HELPER_ABSENT` / `PACKAGE_CONFIG_MISSING` / `CONFIG_INVALID` / `PAGE_UNMATCHED` / `PAGE_CONFLICT`；其中 `PACKAGE_CONFIG_MISSING` 不经过页面匹配即可得出（§5.2） |
 | 搜索执行完成 | 已按固定顺序发出动作/启动请求，底层无明确错误；**不等于搜到结果** |
 | 页面级辅助器原则 | 同应用多页面各自独立声明 helpers；禁止跨页借用、扫描、继承、覆盖、合并、默认回退 |
 | Targets 集合 | `helpers.targets` 每页一个对象，内部按原始目标名可含多个目标定义，名称唯一 |
@@ -169,6 +175,8 @@
 | `SnapshotNotRequired` / `Error` | 调用方未要求快照 / 不可归类异常 | 不得视为成功或配置缺失 |
 
 - **【源码事实】** `NotFound` 与 `Matched(definition=null)` 是两种不同状态，**不得归并**；本文用 `configState` 区分它们（§5.3），而不是合并成"没有专用配置"。
+- **【已确定设计】** 本版路由**不通过调用 `HelperResolver` 去发现"整包没有配置"**：包级 `CONFIG_MISSING` 在配置加载后直接分流到 `GENERIC`，`PageMatcher` 不执行（§5.3 第 5 行、§5.4）。
+  因此 `NotFound` 只是"该包没有任何页面配置"在 `HelperResolver` 层的等价表达，**绝不表示**"页面已匹配、但该页没有 `Search Helper`"——后者只能由 `Matched(definition=null)` 表达。
 
 ### 2.4 `MacroBuilder` 现状（含两个旧拒绝点）
 
@@ -257,12 +265,22 @@ CommandDispatcher（队列/串行/15s 整体超时，保持不变）
         ▼
 MacroTvCommandExecutor（既有编排点；E2 在此接入新路由）
         │
-        ├─① PageObserver.observe()                       一次
+        ├─① PageObserver.observe()                        一次
         ├─② 目标包 = action.targetPackage ?: snapshot.packageName
-        ├─③ PageConfigLoader.reloadPackage(目标包)         一次
-        └─④ HelperResolver.resolve(Search, 同一快照)       一次（内部一次 PageMatcher）
+        ├─③ PageConfigLoader.reloadPackage(目标包)          一次
+        └─④ 按配置加载状态分流（本步之前不做任何页面匹配）
+                 ├─ CONFIG_INVALID ─▶ 路由 = FAIL（SEARCH_CONFIG_INVALID；不执行 PageMatcher）
+                 ├─ CONFIG_MISSING ─▶ 路由 = GENERIC（configState = PACKAGE_CONFIG_MISSING）
+                 │                    **不执行 PageMatcher**
+                 └─ CONFIG_LOADED  ─▶ ⑤ HelperResolver.resolve(Search, 同一快照) 一次
+                                        （内部恰好一次 PageMatcher）
+                                          ├─ UnsupportedConfig / InvalidConfig ─▶ 路由 = FAIL
+                                          ├─ PageMatchFailed(Unmatched/Conflict/快照/包名) ─▶ 路由 = FAIL
+                                          ├─ Matched(definition = null) ─▶ 路由 = GENERIC
+                                          │                                configState = PAGE_HELPER_ABSENT
+                                          └─ Matched(definition != null) ─▶ 路由 = DEDICATED
                  │
-                 ▼
+                 ▼（以上分支已定出唯一路由，交统一入口）
         EnhancedSearchCoordinator（新，统一入口 / 路由 / 结果映射 / 日志）
                  │
                  ├─ 路由 = FAIL ─────────────▶ 明确失败（配置无效/未匹配/冲突/快照不可用/目标包不符）
@@ -278,6 +296,7 @@ MacroTvCommandExecutor（既有编排点；E2 在此接入新路由）
                  │                                 Tap(entry) → [Tap(switch)] → [wait] → Tap(key)… → [Tap(submit)]
                  │
                  └─ 路由 = GENERIC ──────────▶ GenericSearchBranch（无配置、无 method、无参数）
+                          ├─ 入口：CONFIG_MISSING（① 场景 A）或 Matched(def=null)（② 场景 B）
                           ├─ 关键词：原文，不做 queryFormat 转换
                           ├─ MacroBuilder 通用入口：快照内恰好 1 个可见"搜索"入口
                           │     0 个 → SEARCH_ENTRY_NOT_FOUND；≥2 个 → SEARCH_ENTRY_AMBIGUOUS
@@ -287,6 +306,8 @@ MacroTvCommandExecutor（既有编排点；E2 在此接入新路由）
 
 - `DEDICATED` / `GENERIC` 是**互斥**的两条能力路径，由图在**执行前**一次性确定（§5.4）。
 - `GENERIC` 不是 `DEDICATED` 任何分支的后续步骤，图中不存在从专用执行失败指向通用搜索的箭头。
+- `PageMatcher` 只在 `CONFIG_LOADED` 之后执行一次；`CONFIG_MISSING` 的通路从配置加载**直接**进入 `GENERIC`，
+  图中不存在从该状态指向页面匹配的箭头。`GENERIC` 的两个入口都不是"页面匹配失败"。
 
 ### 3.3 关键边界
 
@@ -294,6 +315,8 @@ MacroTvCommandExecutor（既有编排点；E2 在此接入新路由）
 - **【已确定设计】** 不改写用户意图：M4 输出什么就执行什么；搜索只在当前页面执行，不自动启动影视应用（`LaunchApp` 是另一意图）。
 - **【已确定设计】** 路由由**配置状态**决定，不由执行结果决定；这是"通用搜索不是失败回退"的结构性保证（§5.9）。
 - **【已确定设计】** 专用配置优先：当前页有 `helpers.search` 时**只**按它执行，不可能落到通用分支。
+- **【已确定设计】** 页面匹配是有条件的前置步骤：`CONFIG_MISSING` 与 `CONFIG_INVALID` 在页面匹配**之前**就已分流，
+  只有 `CONFIG_LOADED` 才需要"唯一匹配 + 本页 Helper"。因此 `GENERIC` 有两个入口，但**都不是**"页面匹配失败后的兜底"。
 
 ### 3.4 复用清单
 
@@ -362,11 +385,11 @@ MacroTvCommandExecutor（既有编排点；E2 在此接入新路由）
 | 配置来源 | 当前页 `helpers.search` | **无配置** |
 | 是否 method | 是，四选一 | **不是**；不进入 `method` 枚举 |
 | 是否需要页面 JSON | 是 | 否 |
-| 是否需要页面唯一匹配 | 是（四种 method 都必须） | 否（但需要可用快照） |
+| 是否需要页面唯一匹配 | 是（四种 method 都必须） | 场景 A 不需要；场景 B 需要一次唯一匹配（仅用于确认本页未声明） |
 | 是否转换关键词 | 是（`queryFormat`） | **否**，固定原文 |
 | 是否可提交 | `GENERAL`/`VIRTUAL_KEYBOARD` 可配 `submit` | **否**，固定不提交 |
 | 入口来源 | 配置的 `entry` 坐标，或 Intent/DeepLink | 快照内唯一"搜索"控件 |
-| 触发条件 | 当前页有 `helpers.search` | 确定当前页没有 `helpers.search` |
+| 触发条件 | 当前页有 `helpers.search` | 场景 A：整包无配置（`CONFIG_MISSING`，不做页面匹配）；场景 B：本页未声明 `helpers.search`（`Matched(def=null)`）（§5.5） |
 | 失败是否切换 | 否 | 否 |
 
 **两类能力不是五种可配置 method。** 内置通用搜索**不应**被写入 `helpers.search.method`，也不应被伪装成某种配置值（如 `"GENERIC"`/`"AUTO"`）。
@@ -377,18 +400,22 @@ MacroTvCommandExecutor（既有编排点；E2 在此接入新路由）
 
 1. 页面快照可用性（`packageName` 非空、`stable=true`、`recognitionError == null`）。
 2. 目标包解析结果（见 §5.7）。
-3. 包级配置加载状态（`CONFIG_MISSING` / `CONFIG_LOADED` / `CONFIG_INVALID`）。
-4. `HelperResolver` 对 `HelperReference.Search` 的解析结果。
+3. 包级配置加载状态（`CONFIG_MISSING` / `CONFIG_LOADED` / `CONFIG_INVALID`）——**先判此项**。
+4. `HelperResolver` 对 `HelperReference.Search` 的解析结果——**仅当第 3 项为 `CONFIG_LOADED` 时才存在**；
+   `CONFIG_MISSING` 与 `CONFIG_INVALID` 下该输入不参与路由，且**不调用页面匹配**。
+
+判断顺序固定为：**加载状态 → （仅在 `CONFIG_LOADED` 时）页面匹配结果 → 路由**。不存在"先页面匹配、再看配置状态"的顺序，
+也不存在为了取得第 4 项而对 `CONFIG_MISSING` 强行调用 `HelperResolver` 的做法。
 
 ### 5.3 路由决策矩阵（唯一权威）
 
-| # | 观察与配置状态 | `HelperResolver` 结果 | `configState` | 路由 | 结果 |
+| # | 观察与配置状态 | `HelperResolver` 结果（仅 `CONFIG_LOADED` 行填写） | `configState` | 路由 | 结果 |
 |---|---|---|---|---|---|
 | 1 | 快照不可用（null/包名缺失/不稳定/识别错误） | — | — | `FAIL` | `SEARCH_PAGE_SNAPSHOT_UNAVAILABLE` |
 | 2 | 无显式目标包且快照无包名 | — | — | `FAIL` | `SEARCH_TARGET_PACKAGE_UNRESOLVED` |
 | 3 | 显式目标包 ≠ 快照包名 | — | — | `FAIL` | `SEARCH_TARGET_NOT_FOREGROUND`（**不启动目标应用**） |
 | 4 | 目标包未安装 | — | — | `FAIL` | `SEARCH_TARGET_NOT_INSTALLED` |
-| 5 | 包级配置缺失 | `NotFound` | `PACKAGE_CONFIG_MISSING` | **`GENERIC`** | 通用分支结果 |
+| 5 | 包级配置缺失（`CONFIG_MISSING`） | **不调用**（无页面匹配） | `PACKAGE_CONFIG_MISSING` | **`GENERIC`** | 通用分支结果 |
 | 6 | 包级配置无效 | `InvalidConfig` | `CONFIG_INVALID` | `FAIL` | `SEARCH_CONFIG_INVALID`（带原因码） |
 | 7 | 辅助器结构未注册/不支持 | `UnsupportedConfig` | `CONFIG_INVALID` | `FAIL` | `SEARCH_CONFIG_INVALID`（`reason=HELPER_SCHEMA_UNAVAILABLE`） |
 | 8 | 页面零命中 | `PageMatchFailed(Unmatched)` | `PAGE_UNMATCHED` | `FAIL` | `SEARCH_PAGE_NOT_MATCHED` |
@@ -399,11 +426,17 @@ MacroTvCommandExecutor（既有编排点；E2 在此接入新路由）
 | 13 | 专用执行失败（任意 method） | — | `DEDICATED_PRESENT` | **不改变** | 专用失败码；**不进入通用** |
 | 14 | 通用执行失败 | — | 同第 5/11 行 | **不改变** | 通用失败码；**不回查专用** |
 
+**关于第 5 行与第 6 行的执行顺序**：两者都**在页面匹配之前**判定。第 5 行不调用 `HelperResolver`，也不调用 `PageMatcher`；
+第 6 行（含第 7 行）同样不调用页面匹配。第 8～12 行才需要 `CONFIG_LOADED` 前提。
+
 补充规则：
 
 - `SnapshotNotRequired` / `Error` 不得被解释为"没有专用配置"：前者表示调用方没有要求快照（本流程恒要求），后者是解析异常，一律 `FAIL`。
 - **没有专用 Search Helper 是允许进入通用搜索的正常情况**，不是错误。
 - **专用配置无效不是通用搜索的触发条件；专用搜索执行失败也不是通用搜索的触发条件。**
+- `NotFound`（该包无任何页面配置）在语义上等价于 `CONFIG_MISSING`，对应第 5 行；它**不表示**"页面已匹配但缺 `Search Helper`"，
+  后者只由 `Matched(def=null)`（第 11 行）表达。两者对应的 `configState`（`PACKAGE_CONFIG_MISSING` / `PAGE_HELPER_ABSENT`）**永不合并**。
+- `PageMatchFailed` 的任何形态（未匹配/冲突/快照不可用/包名不一致）都**不是**通用搜索的触发条件。
 
 ### 5.4 路由流程图（含全部分支）
 
@@ -422,45 +455,94 @@ SearchMedia(query, targetPackage?)
         ▼
 ③ PageConfigLoader.reloadPackage(目标包) 一次
         │
-        ▼
-④ HelperResolver.resolve(Search, 同一快照) 一次（内部一次 PageMatcher）
+        │  ── 配置加载状态分流：三选一，只有 CONFIG_LOADED 会进入页面匹配
         │
-        ├── CONFIG_INVALID / UnsupportedConfig ─▶ FAIL SEARCH_CONFIG_INVALID（不进入通用搜索）
-        ├── PageMatchFailed(Unmatched) ────────▶ FAIL SEARCH_PAGE_NOT_MATCHED（不进入通用搜索）
-        ├── PageMatchFailed(Conflict) ─────────▶ FAIL SEARCH_PAGE_CONFLICT（不进入通用搜索）
-        ├── PageMatchFailed(快照/包名) ────────▶ FAIL 对应快照或包名错误（不进入通用搜索）
+        ├──── CONFIG_INVALID ───────────────────▶ FAIL SEARCH_CONFIG_INVALID（不执行 PageMatcher）
         │
-        ├── NotFound ────────────────────────────┐
-        ├── Matched(definition = null) ──────────┤ 路由 = GENERIC
-        │                                        │ configState = PACKAGE_CONFIG_MISSING
-        │                                        │             / PAGE_HELPER_ABSENT
-        │                                        ▼
-        │                          通用分支：无配置、无 method、无参数
-        │                          关键词 = 原文（不转换）
-        │                          MacroBuilder 通用入口：快照内恰好 1 个可见"搜索"入口
-        │                            ├ 0 个  → FAIL SEARCH_ENTRY_NOT_FOUND
-        │                            ├ ≥2 个 → FAIL SEARCH_ENTRY_AMBIGUOUS
-        │                            └ 1 个  → Macro[Tap(入口), SetText(原文)]（无提交键）
-        │                                        → MacroExecutor 顺序执行 → 结束并报告
+        ├──── CONFIG_MISSING ───────────────────▶ 路由 = GENERIC
+        │                                         configState = PACKAGE_CONFIG_MISSING
+        │                                         **不执行 PageMatcher**（直接跳到下方 GENERIC）
         │
-        └── Matched(definition != null) ─────────┐ 路由 = DEDICATED
-                                                 ▼
-                                   按本页 method 执行（四选一；执行前确定，执行期不变）
-                                     ├ GENERAL          → Tap(entry) → SetText → [PressKey(DPAD_CENTER)]
-                                     ├ EXPLICIT_INTENT  → APP startActivity / ROOT am start -n
-                                     ├ DEEP_LINK        → APP ACTION_VIEW / ROOT am start -a VIEW -d
-                                     └ VIRTUAL_KEYBOARD → Tap(entry) → [切键盘+wait] → 逐字符 Tap → [提交]
-                                                 │
-                                                 ├── 失败 → 专用失败码上报（不回通用、不换 method）
-                                                 └── 成功 → EXECUTED（goalVerified = false）
+        └──── CONFIG_LOADED
+                 │
+                 ▼
+        ④ HelperResolver.resolve(Search, 同一快照) 一次（内部恰好一次 PageMatcher）
+                 │
+                 ├── UnsupportedConfig ─────────▶ FAIL SEARCH_CONFIG_INVALID（不进入通用搜索）
+                 ├── PageMatchFailed(Unmatched) ▶ FAIL SEARCH_PAGE_NOT_MATCHED（不进入通用搜索）
+                 ├── PageMatchFailed(Conflict) ─▶ FAIL SEARCH_PAGE_CONFLICT（不进入通用搜索）
+                 ├── PageMatchFailed(快照/包名) ▶ FAIL 对应快照或包名错误（不进入通用搜索）
+                 │
+                 ├── Matched(definition = null) ─▶ 路由 = GENERIC
+                 │                                 configState = PAGE_HELPER_ABSENT
+                 │
+                 └── Matched(definition != null) ▶ 路由 = DEDICATED
+
+路由在上图全部分支结束后**一次确定**，执行期不再改变
+        │
+        ├── route = FAIL（①②③④ 的失败分支）──▶ 上报失败码，不进入任何执行分支
+        │
+        ├── route = GENERIC ──▶ 通用分支：无配置、无 method、无参数
+        │        入口仅两个：CONFIG_MISSING（场景 A）／ Matched(def=null)（场景 B）
+        │        关键词 = 原文（不转换）
+        │        MacroBuilder 通用入口：快照内恰好 1 个可见"搜索"入口
+        │          ├ 0 个  → FAIL SEARCH_ENTRY_NOT_FOUND
+        │          ├ ≥2 个 → FAIL SEARCH_ENTRY_AMBIGUOUS
+        │          └ 1 个  → Macro[Tap(入口), SetText(原文)]（无提交键）
+        │                     → MacroExecutor 顺序执行 → 结束并报告
+        │        （通用失败不回查专用配置、不换用任何 method）
+        │
+        └── route = DEDICATED（仅 Matched(def!=null)）
+                 │
+                 ▼
+        按本页 method 执行（四选一；执行前确定，执行期不变）
+          ├ GENERAL          → Tap(entry) → SetText → [PressKey(DPAD_CENTER)]
+          ├ EXPLICIT_INTENT  → APP startActivity / ROOT am start -n
+          ├ DEEP_LINK        → APP ACTION_VIEW / ROOT am start -a VIEW -d
+          └ VIRTUAL_KEYBOARD → Tap(entry) → [切键盘+wait] → 逐字符 Tap → [提交]
+                 │
+                 ├── 失败 → 专用失败码上报（不回通用、不换 method）
+                 └── 成功 → EXECUTED（goalVerified = false）
 ```
+
+- 图中 `CONFIG_MISSING` 与 `CONFIG_INVALID` 都在 `④` 之前结束，因此这两条路径**没有页面匹配**；
+  通用搜索的两个入口都不是"页面匹配失败"，专用搜索也与通用分支互斥。
 
 ### 5.5 通用搜索的触发条件
 
-**允许（正面清单，穷尽）**：
+通用搜索有**且只有两个**合法触发场景。两者都在"发出一条动作之前"确定，且互不重叠。
 
-1. 目标包**没有任何页面配置**（`NotFound` / `CONFIG_MISSING`），且快照可用、包名一致、包已安装。
-2. 目标包配置有效，当前页面**唯一命中**，但该页**没有** `helpers.search`（`Matched(def=null)`）。
+**场景 A：整个目标应用没有页面配置（`CONFIG_MISSING`）**
+
+条件（必须同时成立）：
+
+1. 当前页面快照可用（`packageName` 非空、`stable=true`、`recognitionError == null`）。
+2. 已明确目标包（显式 `targetPackage` 或 `snapshot.packageName`）。
+3. 当前前台包与目标包满足一致性要求（§5.7）。
+4. 包级配置加载结果为 `CONFIG_MISSING`。
+
+处理：
+
+- 直接进入内置通用搜索分支。
+- **不执行 `PageMatcher`**（本场景不产生页面匹配结果，也不需要页面匹配才能判断"没有专用 Search"）。
+- 不要求目标应用预先存在任何页面配置。
+- 不读取其他应用或页面的辅助器配置。
+
+**场景 B：应用配置已加载，当前唯一匹配页面没有 Search Helper**
+
+条件（必须同时成立）：
+
+1. 当前页面快照可用。
+2. 目标应用配置加载成功（`CONFIG_LOADED`）。
+3. `PageMatcher` **唯一匹配**当前页面。
+4. `HelperResolver` 返回当前页面的 `Matched(definition = null)`，即该页面未声明 `helpers.search`。
+
+处理：
+
+- 进入内置通用搜索分支。
+- 不从其他页面借用 Search Helper。
+- 不查找应用级默认 Search Helper（不存在该机制，§4.1 第 8 条）。
+- **不执行第二次 `PageMatcher`**（本场景只允许那一次唯一匹配）。
 
 **不允许（反面清单，穷尽）**：
 
@@ -473,10 +555,28 @@ SearchMedia(query, targetPackage?)
 7. 当前页有 `helpers.search`，无论其 method 是什么、执行是否成功。
 8. 上一次搜索失败（含专用搜索的任何失败码）。
 
+**三种"看起来像没有配置"的状态必须区分**：
+
+| 状态 | 准确含义 | 是否触发通用搜索 |
+|---|---|---|
+| `CONFIG_MISSING`（`HelperResolver` 层等价于 `NotFound`） | **整个目标应用**没有任何页面配置 | 是（场景 A，**不经过页面匹配**） |
+| `Matched(definition = null)` | 配置已加载，页面唯一命中，但该页未声明 `helpers.search` | 是（场景 B） |
+| `PageMatchFailed(Unmatched)` | 配置已加载，但**没有任何页面**匹配当前页面 | **否**，`FAIL` |
+
+- `NotFound` **不得**被读成"页面已匹配、只是缺 Search Helper"——该含义只属于 `Matched(definition = null)`。
+- `CONFIG_MISSING` **不得**被读成"当前页面配置缺少 Search Helper"——它表示整包无配置，与"哪个页面"无关。
+- 场景 A 与场景 B 的 `configState` 分别是 `PACKAGE_CONFIG_MISSING` 与 `PAGE_HELPER_ABSENT`，**永不合并**（§5.10）。
+
+**术语澄清（`NotFound` 只属于 `HelperResolver` 层）**：`PageMatcher` 的结果只有 `Unmatched` / `Matched` / `Conflict`（§2.2），
+**不产生 `NotFound`**。因此"页面未匹配"在本文件中一律写作 `PageMatchFailed(Unmatched)`，它属于**失败**；
+而 `NotFound` 只用于 `HelperResolver` 层，等价于 `CONFIG_MISSING`，属于**场景 A 的合法入口**。
+若其他文档或口头表述用"PageMatcher NotFound"指页面未匹配，应按 `Unmatched`（失败）理解，不得与场景 A 混淆（登记 E1-Q13）。
+
 判据统一为一句：**能否从已加载的配置状态出发，确定「当前页面不存在适用的专用 Search 配置」**。能确定则允许通用；不能确定则失败。
 
-- 第 1 种情况成立是因为该包**没有任何页面**声明 Search，当前页必然没有；
-- 第 8 种情况不成立是因为触发条件是配置状态，不是执行历史。
+- 场景 A 成立是因为该包**没有任何页面**声明 Search，当前页必然没有；
+- 场景 B 成立是因为配置已加载且页面唯一命中，直接读到的定义就是 `null`；
+- 反面清单第 8 种不成立是因为触发条件是配置状态，不是执行历史。
 
 ### 5.6 通用搜索执行原则
 
@@ -490,6 +590,8 @@ SearchMedia(query, targetPackage?)
 8. 不将专用配置执行失败作为触发条件；不因 `CONFIG_INVALID` 降级为通用。
 9. 不修改 M4 `IntentParser` 与 `AppRegistry`。
 10. 不把通用搜索逻辑塞入 `AndroidMacroActionExecutor`；它不感知搜索语义。
+11. 场景 A（`CONFIG_MISSING`）**不执行 `PageMatcher`**；场景 B 直接复用那一次唯一匹配的结果，**不追加匹配、不换页面重试**。
+12. 通用分支不会因为"找不到入口"（`SEARCH_ENTRY_NOT_FOUND` / `SEARCH_ENTRY_AMBIGUOUS`）而改走专用搜索。
 
 ### 5.7 `SearchMedia.targetPackage` 的处理
 
@@ -557,12 +659,14 @@ SearchMedia(query, targetPackage?)
 
 | 判据 | 本版设计 |
 |---|---|
-| 触发依据 | 只看**配置状态**（`NotFound` / `Matched(def=null)`），不看任何执行结果 |
+| 触发依据 | 只看**配置状态**（`CONFIG_MISSING` 或 `Matched(def=null)`），不看任何执行结果 |
 | 决策时机 | 在**发出任何动作之前**一次确定，执行期不可改变 |
+| 决策位置 | 配置加载后先分流：`CONFIG_MISSING` 不做页面匹配即入 `GENERIC`；`CONFIG_LOADED` 才做唯一匹配 |
 | 分支互斥 | 路由是一个三值 `when`，`GENERIC` 与 `DEDICATED` 不可能同时成立 |
 | 失败路径 | 专用分支的任何失败码直接上报，代码中没有"失败 → 再试通用"的转移 |
 | 反向路径 | 通用失败也不回查专用配置 |
 | 配置错误 | `CONFIG_INVALID` 一律 `FAIL`，通用搜索不接在配置错误之后 |
+| 页面未匹配 | `PageMatchFailed` 一律 `FAIL`，不被当作"没有专用配置" |
 
 一句话：**通用搜索是"没有专用配置时的默认能力选择"，不是"专用配置不好用时的补救措施"。**
 
@@ -573,7 +677,7 @@ SearchMedia(query, targetPackage?)
 - 配置缺失现在是**路由条件**（`configState = PACKAGE_CONFIG_MISSING | PAGE_HELPER_ABSENT`），不是失败。
 - 因此 SearchMedia 路由**不再返回** `SEARCH_CONFIG_MISSING`；E2 不得再引入该终止码，避免"既允许通用、又报配置缺失"的双口径。
 - 需要"配置缺失"这一事实时，从结果字段 `configState` 读取，并在失败消息中附带（例如"该应用没有页面配置，且未找到通用搜索入口"）。
-- 保留的区分：`PACKAGE_CONFIG_MISSING`（整个包没有配置）与 `PAGE_HELPER_ABSENT`（有配置，但当前页没声明）**永不合并**。
+- 保留的区分：`PACKAGE_CONFIG_MISSING`（整个包没有配置，**入口不经过页面匹配**）与 `PAGE_HELPER_ABSENT`（有配置且页面唯一命中，但当前页没声明）**永不合并**。
 
 ---
 
@@ -581,6 +685,10 @@ SearchMedia(query, targetPackage?)
 
 四种 method 均为**确定方式**，每个页面的 Search Helper 只选择一种；不同页面可选不同 method。
 **不存在候选策略列表，不存在自动尝试其他 method，不存在通道自动降级。**
+
+**四种 method 的页面级前提不因通用搜索的存在而放宽**：`CONFIG_MISSING` 场景 A 不执行页面匹配，只说明"该包没有配置可匹配"，
+**不意味着**专用搜索不需要页面唯一匹配。只要某个页面要使用专用搜索，仍必须先 `CONFIG_LOADED` → 页面唯一命中 → 读到该页 `helpers.search`
+（§5.3 第 12 行、§7.1）。
 
 ### 6.1 GENERAL（必须由当前页显式声明）
 
@@ -969,11 +1077,12 @@ screenY = round(normalizedY * displayHeightPixels).coerceIn(0, displayHeightPixe
 
 ### 9.7 坐标采集要求（人工，非 E1 工具）
 
-1. 在 T1 打开目标应用搜索页并呼出目标键盘。
-2. 用现有页面诊断/远程采集取得快照；键盘节点有 `bounds` 时取中心，自绘无节点时记录不可用。
-3. 节点不可用 → 人工逐键点击并记录坐标证据（截图 + 分辨率 + 点击结果），**不得根据图片目测估算**。
-4. 至少验证入口、切换键、每个字符键、提交键，并记录动作前后页面。
-5. 未实测的坐标标 TODO，**不得作为正式资产**。
+- 坐标**只能通过 T1 实采获得**，**不得**根据截图或图片目测估算。
+- 采集对象至少覆盖：入口、切换键、每个字符键、提交键；每项必须留下可复核证据（截图 + 分辨率 + 点击结果）。
+- 自绘键盘没有可用节点时按人工逐键采集处理；有节点时取其中心。
+- 未实测的坐标一律标 TODO，**不得作为正式资产**。
+
+> 具体采集步骤、记录表格式与判定方法归 `M5_E_Test_Plan.md`，本节只保留设计侧约束。
 
 ---
 
@@ -1043,12 +1152,13 @@ runcon u:r:shell:s0 am start -a android.intent.action.VIEW -d <uri> -p <resolved
 |---|---|
 | `RootShellGateway` 三方法、`su -c` + 引用 + 退出码标记 + 4 KiB + 轮询超时 | **源码已确认** |
 | `runcon u:r:shell:s0 input keyevent` 按键注入（DPAD_UP/DOWN/LEFT/RIGHT/CENTER） | **T1 已验证**（M5-D4） |
-| 央视频 `am start -n … --es search_key` 经 `adb shell su 0 runcon …` | **独立测试已验证 + 真机现象已观察** |
+| 央视频 `am start` + `--es search_key`（经 `su 0 runcon` 通道） | **独立测试已验证 + 真机现象已观察** |
 | 生产 `SuRootShellGateway`（`su -c`）执行 `am start` | **尚未验证** |
 | `su -c` 与 `su 0 runcon` 等价性 | **尚未验证** |
 | `am` 对 `--el`/`--ef` 的支持（Android 7.1） | **尚未验证** |
 
 **不得**声称现有 Root 通道已通过 T1 搜索验证；E2 必须经生产 App 内链路复测（§15）。
+复测的具体操作步骤、输入组合与判定标准归 `M5_E_Test_Plan.md`；本节只界定"能否声称已验证"。
 
 ---
 
@@ -1154,6 +1264,8 @@ data class SearchExecutionResult(
 | 通用 | `SEARCH_EXECUTION_ERROR` | 未归类异常（不得吞掉取消） |
 
 - **本版不再产生 `SEARCH_CONFIG_MISSING`**（见 §5.10）；"配置缺失"通过 `configState` 表达。
+- `SEARCH_PAGE_NOT_MATCHED` / `SEARCH_PAGE_CONFLICT` **只在 `CONFIG_LOADED` 路径上可能产生**：`CONFIG_MISSING` 未做页面匹配，
+  不可能报"页面未匹配"；`CONFIG_INVALID` 在页面匹配之前已按配置错误失败。
 - 与既有 `ErrorCodes` 的关系：`ROOT_*` 已存在，但搜索运行时统一用 `SEARCH_ROOT_*` 作为 `searchError`，底层 details 保留 `rootStatus`/`rootExitCode`/`rootStderr`；不得两套并存。
 
 ### 12.3 执行完成 ≠ 搜索成功
@@ -1227,9 +1339,9 @@ data class SearchExecutionResult(
 
 32 字符时动作序列可能是：入口 Tap + 切换 Tap + `switchWaitMs`（最高 5000ms）+ 32 次字符 Tap + 提交 Tap。按默认 300ms 间隔粗算字符间隔已 ≈9.6s，叠加后**可能逼近或超过 15000ms**。
 
-- E4 必须记录：单次 Tap 实际耗时、32 字符总耗时、切换等待取值、失败发生在第几个字符、失败码是动作失败还是任务超时。
+- E4 必须实测并记录耗时数据（单次 Tap 耗时、整体耗时、失败位置与失败码类型）；测量方法与输入组合归 `M5_E_Test_Plan.md`。
 - 若确不足：先记录数据，再评审最小调整方案（如按实测下调 VK 上限、或在 E4 任务书内调整 `switchWaitMs` 默认/上限），并登记。
-- **不提前增加动态超时机制**（不做按字符数动态预算、不做执行中延长、不做分段超时链）。
+- **不提前增加动态超时机制**（不做按字符数动态预算、不做执行中延长、不做分段超时链）；整体 15s 超时不由 E1 延长。
 
 ---
 
@@ -1259,7 +1371,7 @@ data class SearchExecutionResult(
 | 位置 | 改动 | 边界 |
 |---|---|---|
 | `PageConfigWhitelists` / `PageConfigValidator` | E2 注册 `search` 子 Schema 并做**单页**严格校验 | 不新增包级唯一性检查、不加特殊页排除、不改 `schemaVersion` |
-| `MacroTvCommandExecutor` 的 SearchMedia 分支 | E2 改为：观察一次 → 解析目标包 → 加载一次 → `HelperResolver` → 交 `EnhancedSearchCoordinator` | 不改其他动作分支、不改 `TvCommandExecutor` 契约 |
+| `MacroTvCommandExecutor` 的 SearchMedia 分支 | E2 改为：观察一次 → 解析目标包 → 加载一次 → **按加载状态分流**（`CONFIG_INVALID`/`CONFIG_MISSING` 直接定路由；仅 `CONFIG_LOADED` 调 `HelperResolver`）→ 交 `EnhancedSearchCoordinator` | 不改其他动作分支、不改 `TvCommandExecutor` 契约；不对 `CONFIG_MISSING` 调用页面匹配 |
 | `MacroBuilder` | 新增一个公开入口 `buildGenericSearch(query, snapshot, expectedPackage)`；函数体与现有私有 `genericSearch()` **完全相同**（仅可见性/入口名变化） | `buildSearchMedia()` 行为、`targetPackage` 拒绝、`SEARCH_HELPER_UNSUPPORTED`、既有测试全部保持不变；`genericSearch` 不被删除、不被重构 |
 
 **为什么需要这一个入口**：通用分支必须与 M5-C 的入口发现规则**完全一致**，否则会出现两套"什么是搜索入口"的判断并逐渐漂移。
@@ -1318,7 +1430,7 @@ app/AppContainer（唯一装配点）
 |---|---|---|---|
 | **E0** | 应用搜索能力调查：央视频、银河奇异果的入口、Activity/Extra、可编辑性、键盘形态、提交方式、结果页特征 | 不改业务代码；不做大规模逆向 | 产出调查报告与未确定问题清单 |
 | **E1** | 本文件：架构、配置契约、通用分支、执行规则、阶段边界 | 不实现代码；不创建正式资产 | 本文冻结评审通过 |
-| **E2** | ① 注册 `helpers.search` 子 Schema + 单页严格校验；② `SearchConfigParser` / `EnhancedSearchCoordinator` 路由骨架；③ **内置通用搜索分支**（复用 `MacroBuilder` 通用入口 + `MacroExecutor`）；④ `GENERAL`（`DPAD_CENTER`、Tap 同源 displayMetrics）；⑤ `EXPLICIT_INTENT` APP/ROOT；⑥ `DEEP_LINK` APP/ROOT（可按任务书后移）；⑦ `MacroTvCommandExecutor` 旧拒绝点前接入，四种 method 与通用分支共用一次观察；⑧ 路由矩阵 JVM 测试（含"配置无效/执行失败不进入通用"） | 不做 VK；不加拼音库；不改 M4/M5-A/B/C/D 语义；不做结果识别/选片/播放；不做正式多应用资产；不改造 key-test | 依赖 M5-D；`:tv` 全量回归；T1 验证生产 `su -c` 与 `su 0 runcon` 等价性、央视频 APP 通道、通用分支（含失败场景） |
+| **E2** | ① 注册 `helpers.search` 子 Schema + 单页严格校验；② `SearchConfigParser` / `EnhancedSearchCoordinator` 路由骨架；③ **内置通用搜索分支**（复用 `MacroBuilder` 通用入口 + `MacroExecutor`）；④ `GENERAL`（`DPAD_CENTER`、Tap 同源 displayMetrics）；⑤ `EXPLICIT_INTENT` APP/ROOT；⑥ `DEEP_LINK` APP/ROOT（可按任务书后移）；⑦ `MacroTvCommandExecutor` 旧拒绝点前接入，四种 method 与通用分支共用一次观察；⑧ 路由矩阵 JVM 测试（含"配置无效/执行失败不进入通用""`CONFIG_MISSING` 不做页面匹配"） | 不做 VK；不加拼音库；不改 M4/M5-A/B/C/D 语义；不做结果识别/选片/播放；不做正式多应用资产；不改造 key-test | 依赖 M5-D；`:tv` 全量回归；T1 验证生产 `su -c` 与 `su 0 runcon` 等价性、央视频 APP 通道、通用分支（含失败场景） |
 | **E3** | `SearchKeywordConverter`：三种格式、复用 `PinyinMatcher.syllables`、长度/控制字符/失败码、与专用路径集成 | 第二套拼音库；改 `PinyinMatcher` 行为；多音字消歧/候选/纠错；VK 键位 | E2 配置模型稳定；M4 回归通过；词表测试 |
 | **E4** | 键盘档案 Store/Validator（直接字符键）、assets + filesDir 覆盖、坐标换算（复用同源 provider）、`VIRTUAL_KEYBOARD` 预检/逐字符/提交、`switchWaitMs`、T1 时序与大小写实测 | T9 多击/候选/预测；删除/清空/空格/标点键；采集工具；自动布局识别/OCR；输入后验证；多档案回退；第二套尺寸来源 | E2/E3 完成；T1 坐标实采；32 字符时序数据 |
 | **E5** | 正式 Search/Targets/Player 资产组织与校验、加载/覆盖/诊断、单应用配置评审 | 把应用规则写进 Kotlin；脚本/循环/优先级；结果识别自动判定 | E2/E4 稳定；Schema/Validator 评审；T1 采集 |
@@ -1327,7 +1439,7 @@ app/AppContainer（唯一装配点）
 
 补充边界：
 
-- E2 建议的接入顺序（保证**最多一次观察、一次匹配、一次路由**）：
+- E2 建议的接入顺序（保证**最多一次观察、最多一次页面匹配、一次路由**）：
 
 ```text
 1. snapshot = pageObserver.observe()                                 一次
@@ -1335,14 +1447,20 @@ app/AppContainer（唯一装配点）
      - 缺失 → SEARCH_TARGET_PACKAGE_UNRESOLVED
      - 非空且 != snapshot.packageName → SEARCH_TARGET_NOT_FOREGROUND（不启动应用）
 3. loadResult = pageConfigLoader.reloadPackage(targetPackage)         一次
-4. resolution = helperResolver.resolve(Search, snapshot, packageConfig)
-5. coordinator.route(resolution, loadResult, snapshot, targetPackage) 一次，结果互斥：
+     - CONFIG_INVALID → FAIL SEARCH_CONFIG_INVALID（不做页面匹配）
+     - CONFIG_MISSING → 路由 = GENERIC（configState = PACKAGE_CONFIG_MISSING，不做页面匹配）
+     - CONFIG_LOADED  → 继续第 4 步
+4. resolution = helperResolver.resolve(Search, snapshot, packageConfig)  一次（仅 CONFIG_LOADED 时执行）
+5. coordinator.route(...) 一次，结果互斥：
      - InvalidConfig / UnsupportedConfig → FAIL SEARCH_CONFIG_INVALID
      - PageMatchFailed → FAIL（未匹配/冲突/快照/包名）
-     - NotFound | Matched(def=null) → GENERIC
-     - Matched(def!=null)           → DEDICATED（SearchConfigParser 只类型化该 definition）
+     - Matched(def=null)  → GENERIC（configState = PAGE_HELPER_ABSENT）
+     - Matched(def!=null) → DEDICATED（SearchConfigParser 只类型化该 definition）
 6. 执行；执行后不再观察/匹配/构建
 ```
+
+- 第 3 步是**唯一的分流点**：无应用配置的包在此直接进入通用搜索，不产生也不要求任何页面匹配结果；
+  有效配置的包才进入第 4 步做页面匹配与当前页 Helper 选择；无效配置在第 3 步立即失败。
 
 - E2 的 `DEEP_LINK` 可独立评审后并入；若任务书只做 Intent/Activity，字段仍保留，未实现字段必须被明确拒绝或标记未支持，不能静默忽略后声称支持。
 - E5 才引入正式应用资产；E1～E4 的测试配置只放 `src/test/resources`，不打包进 APK。
@@ -1360,7 +1478,7 @@ app/AppContainer（唯一装配点）
 |---|---|
 | D1 | 搜索能力分两类：专用配置搜索（四 method）与内置通用搜索；两者不是五种 method |
 | D2 | 通用搜索由 `route=GENERIC` 表达，无配置、无 method、无参数，不写入 `method` 枚举 |
-| D3 | 通用搜索只允许两种配置状态：`PACKAGE_CONFIG_MISSING` 与 `PAGE_HELPER_ABSENT` |
+| D3 | 通用搜索只允许两个入口：`PACKAGE_CONFIG_MISSING`（`CONFIG_MISSING`，**不执行页面匹配**）与 `PAGE_HELPER_ABSENT`（`Matched(def=null)`）；两者语义不同，永不合并 |
 | D4 | 配置无效、页面零命中、页面冲突、快照不可用、目标包不符一律失败，**不进入**通用搜索 |
 | D5 | 专用搜索执行失败不触发通用搜索；通用失败也不回查专用 |
 | D6 | 通用搜索复用 `MacroBuilder` 通用入口（唯一可见"搜索"控件 → `Tap + SetText`），不复制实现、不参数化 |
@@ -1378,6 +1496,7 @@ app/AppContainer（唯一装配点）
 | D18 | 正常 Dispatcher 任务串行 ≠ 全局设备互斥；key-test 旁路为第一版接受的开发工具限制 |
 | D19 | `SEARCH_CONFIG_MISSING` 不再作为终止码；配置缺失由 `configState` 表达 |
 | D20 | 全部长度/数量/超时为第一版暂定安全值，先记录实测再评审调整，不截断 |
+| D21 | `PageMatcher` 只在包级配置 `CONFIG_LOADED` 之后执行一次；`CONFIG_MISSING` 直接进入 `GENERIC`、`CONFIG_INVALID` 直接失败，两者都不做页面匹配 |
 
 ### 16.2 尚未解决的设计问题
 
@@ -1395,6 +1514,7 @@ app/AppContainer（唯一装配点）
 | E1-Q10 | 失败日志可能含搜索词，隐私保留策略未定 | 用户内容进入 Logcat | 仅本地诊断、限长、不长期保存；发布前按隐私要求审查 |
 | E1-Q11 | 搜索词转换与「通用分支不转换」并存时，用户可能困惑为何拼音没生效 | 使用体验 | 由 `route=GENERIC` 与日志显式标注；不静默假装已转换 |
 | E1-Q12 | 银河奇异果占位包名 `com.qiyi.video` 与 T1 快照记录 `com.gitvdemo.video` 冲突（§2.9） | 用错包名会导致配置挂到不存在的应用，E6 全流程失败 | 进入 E6 前由项目负责人确认最终值；确认后同步目录名、档案 `packageName`、`intent.component`、`deepLink.packageName` |
+| E1-Q13 | 外部表述可能出现"PageMatcher NotFound"，但 `PageMatcher` 只有 `Unmatched`/`Matched`/`Conflict`；`NotFound` 是 `HelperResolver` 对 `CONFIG_MISSING` 的表达（§2.2、§2.3、§5.5 术语澄清） | 若把"页面未匹配"写成 `NotFound` 并当作通用搜索入口，会破坏"未匹配必须失败"的规则 | 本轮统一为：页面未匹配 = `Unmatched` → `FAIL`；`NotFound` = 整包无配置 → `GENERIC`；措辞差异请项目负责人在评审时确认 |
 
 ### 16.3 交叉一致性自检
 
@@ -1404,8 +1524,14 @@ app/AppContainer（唯一装配点）
 | 是否禁止跨页借用配置 | 是（§4.1、§4.3、§5.6） |
 | Targets 集合与单个 target 是否区分 | 是（§4.2） |
 | 通用搜索是否为独立内置能力、非第五种 method | 是（§5.1、§5.2） |
-| 是否明确当前页无专用配置时的触发条件 | 是（§5.5 正面/反面清单） |
+| 是否明确通用搜索的两个触发入口（`CONFIG_MISSING` / `Matched(def=null)`） | 是（§5.3 第 5/11 行、§5.5 场景 A/B） |
+| `CONFIG_MISSING` 是否直接进入 `GENERIC` 且不执行 `PageMatcher` | 是（§0.4 第 3 条、§3.2、§5.2、§5.3 第 5 行、§5.5 场景 A、§15 第 3 步） |
+| `CONFIG_LOADED` 是否必须先过 `PageMatcher` + `HelperResolver` | 是（§5.2 第 4 项、§5.3 第 8～12 行、§5.4 `④`） |
+| `Matched(definition = null)` 是否进入 `GENERIC` | 是（§5.3 第 11 行、§5.5 场景 B） |
+| 页面未匹配（`Unmatched`）/ 页面冲突 / `CONFIG_INVALID` 是否明确失败 | 是（§5.3 第 6～10 行、§5.5 反面清单） |
+| `NotFound` 是否被当作"当前页缺 Helper"或"页面未匹配" | 否：`NotFound` = 整包无配置 → `GENERIC`；页面未匹配由 `Unmatched` 表达并失败（§5.5 术语澄清、E1-Q13） |
 | 是否明确配置无效/专用失败不触发通用 | 是（§5.3 第 6/7/13 行、§5.9、§12.2） |
+| 是否存在"每次搜索都必须执行一次 `PageMatcher`"的残留表述 | 否（§0.4、§3.2、§5.2、§5.4、§14.2、§15 均已按配置状态分流） |
 | 是否明确通用搜索不跨页读 Helper | 是（§5.6 第 6 条） |
 | 是否明确目标包安全限制 | 是（§5.7） |
 | 四种 method 是否都依赖当前页配置选择 | 是（§6.1～§6.4、§7.1） |
@@ -1419,7 +1545,8 @@ app/AppContainer（唯一装配点）
 
 ---
 
-> **本次任务边界**：本文件为本轮唯一新增文档。
-> 未修改生产代码、测试代码、`AGENTS.md`、开发大纲、`PROJECT_STATUS.md`；
-> 未修改、移动或重命名任何既有文档；未创建 `M5_E_Test_Plan.md` 或 `M5_E1_Change_History.md`；
+> **本次任务边界**：本轮只对本文件做定点修订（路由精度 + 少量测试细节精简）。
+> 未修改生产代码、测试代码、`AGENTS.md`、开发大纲、`PROJECT_STATUS.md`、`AppRegistry`；
+> 未修改 `M5_E1_Source_Investigation.md` 与旧版 `M5_E1_Enhanced_Search_Design.md`；
+> 未创建 `M5_E_Test_Plan.md` 或 `M5_E1_Change_History.md`；未删除、移动或重命名任何文件；
 > 未运行 Gradle 构建、单元测试或 lint；未连接 T1。**E2 未开始。**
